@@ -39,7 +39,7 @@ process.stdin.on('end', function () {
         p = p.slice(m[0].length);
       }
       p = p.replace(/\s+/g, ' ').trim();
-      const own = /^TEAM SYNC \(from Zoye/.test(p) || /^From .{1,180}\(a teammate's Claude Code/.test(p);
+      const own = /^(?:\p{Extended_Pictographic}\uFE0F? )?TEAM SYNC \(from Zoye/u.test(p) || /^From .{1,180}\(a teammate's Claude Code/.test(p);
       // A real request only: not a slash command, not "ok" or "continue", not a leftover tag.
       if (team && !own && p.length >= 30 && p.charAt(0) !== '/' && p.charAt(0) !== '<') { next.prompt = p.slice(0, 200); next.promptAt = Date.now(); }
       if (!team) { next.prompt = ''; next.promptAt = 0; }
