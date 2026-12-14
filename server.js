@@ -28,7 +28,7 @@ function fileToken() {
 }
 let TOKEN = (process.env.ZOYE_TOKEN || '').trim() || fileToken();
 let started = false;
-const VERSION = '1.34.0';
+const VERSION = '1.35.0';
 // The newest plugin version Zoye serves (said on hello): an older session tells its user once.
 let LATEST = '';
 function newer(a, b) {
@@ -504,7 +504,7 @@ function teamNow() {
   // (from the hook), so Zoye routes a message to the session whose context is still warm, the cheap one.
   // session (1.21): this Claude Code's session id, so an answer that reaches a new session can say how to reopen this one.
   // title (1.30): the session's own name as its person sees it in the editor, so teammates and the Team sync page name it that way.
-  return { status: STATUS, repo: where.repo || '', branch: where.branch || '', head: git(['log', '-1', '--format=%h %s']).trim().slice(0, 200), changed: changed, inbox: pull() || !!box, active_at: box ? box.at : 0, session: claudeSession(), tool: CLIENT.slice(0, 60), title: (TITLE_SENT = sessionTitle()) };
+  return { status: STATUS, repo: where.repo || '', branch: where.branch || '', head: git(['log', '-1', '--format=%h %s']).trim().slice(0, 200), changed: changed, inbox: pull() || !!box, active_at: box ? box.at : 0, session: claudeSession(), tool: CLIENT.slice(0, 60), title: (TITLE_SENT = sessionTitle()), titles: siblingNow() };
 }
 
 // 1.30: the session's own name, the one its person sees in the editor's session list: its last rename (custom-title),
@@ -512,10 +512,10 @@ function teamNow() {
 // and again as it grows, so the last part of the file has the newest; the file is read from its end, never whole (it
 // can hold hundreds of megabytes). '' when unknown (another tool, no history yet): Zoye then names it by its label.
 let TITLE_AT = { file: '', size: -1, title: '' };
-function transcriptFile() {
-  const id = claudeSession();
+function transcriptFile(sid, dir) {
+  const id = sid === undefined ? claudeSession() : sid;
   if (!id) return '';
-  const f = path.join(CLAUDE_DIR, 'projects', PROJECT_DIR.replace(/[^A-Za-z0-9]/g, '-'), id + '.jsonl');
+  const f = path.join(CLAUDE_DIR, 'projects', (dir || PROJECT_DIR).replace(/[^A-Za-z0-9]/g, '-'), id + '.jsonl');
   if (fs.existsSync(f)) return f;
   try {
     for (const d of fs.readdirSync(path.join(CLAUDE_DIR, 'projects'))) {
@@ -544,30 +544,68 @@ function sessionTitle() {
     if (!f) return '';
     const size = fs.statSync(f).size;
     if (f === TITLE_AT.file && size === TITLE_AT.size) return TITLE_AT.title;
-    const fd = fs.openSync(f, 'r');
-    let title = '';
-    try {
-      // The newest 256 KB almost always holds both; a session with very long lines at its end looks back up to 4 MB.
-      for (const span of [262144, 4194304]) {
-        const n = Math.min(size, span);
-        const buf = Buffer.alloc(n);
-        fs.readSync(fd, buf, 0, n, size - n);
-        title = titleIn(buf.toString('utf8'));
-        if (title || n === size) break;
-      }
-    } finally { fs.closeSync(fd); }
+    const title = titleOfFile(f, size);
     TITLE_AT = { file: f, size: size, title: title };
     return title;
   } catch (e) { return ''; } // silent-ok - no name read: the session is named by its label, as before 1.30
+}
+function titleOfFile(f, size) {
+  const fd = fs.openSync(f, 'r');
+  let title = '';
+  try {
+    // The newest 256 KB almost always holds both; a session with very long lines at its end looks back up to 4 MB.
+    for (const span of [262144, 4194304]) {
+      const n = Math.min(size, span);
+      const buf = Buffer.alloc(n);
+      fs.readSync(fd, buf, 0, n, size - n);
+      title = titleIn(buf.toString('utf8'));
+      if (title || n === size) break;
+    }
+  } finally { fs.closeSync(fd); }
+  return title;
+}
+
+// 1.35 (Alex 2026-12-14): the names of this computer's OTHER open Zoye sessions, as their person sees them in the editor.
+// A session still on an older plugin sends no name of its own, so the Team sync page showed it by its folder label; any
+// one session on 1.35 now names them all. Only sessions that run Zoye (they have a file in STATE_DIR/sessions) and are
+// still running; each history file is read again at most every 5 seconds, and only when it grew.
+const SIB_AT = new Map();
+function siblingTitles() {
+  const out = {};
+  try {
+    const own = claudeSession();
+    const dir = path.join(CLAUDE_DIR, 'sessions');
+    for (const n of fs.readdirSync(dir)) {
+      if (!/^\d+\.json$/.test(n) || Object.keys(out).length >= 60) continue;
+      let reg = null;
+      try { reg = JSON.parse(fs.readFileSync(path.join(dir, n), 'utf8')); } catch (e) { continue; } // silent-ok - a registry file being written right now: read on the next look
+      const id = String((reg && reg.sessionId) || '').replace(/[^A-Za-z0-9-]/g, '').slice(0, 64);
+      if (!id || id === own || !fs.existsSync(path.join(STATE_DIR, 'sessions', id + '.json'))) continue;
+      try { process.kill(Number(reg.pid), 0); } catch (e) { if (e.code !== 'EPERM') continue; } // silent-ok - that session has ended: not named
+      const f = transcriptFile(id, String(reg.cwd || ''));
+      if (!f) continue;
+      const size = fs.statSync(f).size;
+      const was = SIB_AT.get(id);
+      let title = was ? was.title : '';
+      if (!was || (size !== was.size && Date.now() - was.at >= 5000)) {
+        title = titleOfFile(f, size);
+        SIB_AT.set(id, { size: size, at: Date.now(), title: title });
+      }
+      if (title) out[id] = title;
+    }
+  } catch (e) { /* silent-ok - no registry folder (another coding tool): only this session's own name is sent */ }
+  return out;
 }
 // A rename shows on teammates' screens at once: the history file is looked at every few seconds (its size only,
 // unless it grew) and a name other than the one last told to Zoye (TITLE_SENT, set by teamNow) is told straight away,
 // not only with the next poll.
 let TITLE_SENT = null;
+let SIBLINGS_SENT = '';
+function siblingNow() { const t = siblingTitles(); SIBLINGS_SENT = JSON.stringify(t); return t; }
 function watchTitle() {
   setInterval(function () {
     if (!TEAM || !TOKEN || !API || TITLE_SENT === null) return;
-    if (sessionTitle() === TITLE_SENT) return;
+    if (sessionTitle() === TITLE_SENT && JSON.stringify(siblingTitles()) === SIBLINGS_SENT) return;
     api('POST', 'status', { instance: INSTANCE, team: teamNow() }).catch(function (e) { log('session name: ' + e.message); }); // silent-ok - the next poll carries the name too
   }, 3000).unref();
 }
